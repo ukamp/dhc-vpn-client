@@ -18,7 +18,9 @@ target_compile_options(windivert_loader PRIVATE
 
 # Paths to the amd64 WinDivert binaries, exported as CMake variables for
 # consumers (spike + plugin).
-set(WINDIVERT_DLL_PATH "${CMAKE_SOURCE_DIR}/third_party/windivert/x64/WinDivert.dll"
+set(WINDIVERT_RUNTIME_DIR "${CMAKE_SOURCE_DIR}/third_party/windivert/x64"
+    CACHE PATH "Directory containing the amd64 WinDivert runtime")
+set(WINDIVERT_DLL_PATH "${WINDIVERT_RUNTIME_DIR}/WinDivert.dll"
     CACHE INTERNAL "Path to WinDivert.dll (amd64)")
-set(WINDIVERT_SYS_PATH "${CMAKE_SOURCE_DIR}/third_party/windivert/x64/WinDivert64.sys"
+set(WINDIVERT_SYS_PATH "${WINDIVERT_RUNTIME_DIR}/WinDivert64.sys"
     CACHE INTERNAL "Path to WinDivert64.sys (amd64)")

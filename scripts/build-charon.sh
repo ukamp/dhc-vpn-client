@@ -37,6 +37,16 @@ fi
 # -----------------------------------------------------------------------------
 echo "==> integrate kernel-wintun plugin"
 
+copy_if_different() {
+    local source="$1" destination="$2"
+    if [[ -d "$destination" ]]; then
+        destination="$destination/${source##*/}"
+    fi
+    if ! cmp -s "$source" "$destination"; then
+        cp -f "$source" "$destination"
+    fi
+}
+
 plugin_src="$repo_root/src/plugin/kernel-wintun"
 plugin_dst="$src/src/libcharon/plugins/kernel_wintun"
 mkdir -p "$plugin_dst"
@@ -46,20 +56,20 @@ for f in kernel_wintun_plugin.h   kernel_wintun_plugin.c  \
          kernel_wintun_capture.h  kernel_wintun_capture.c \
          kernel_wintun_session.h \
          Makefile.am; do
-    cp -u "$plugin_src/$f" "$plugin_dst/$f"
+    copy_if_different "$plugin_src/$f" "$plugin_dst/$f"
 done
 
 # The router calls Wintun via wintun_loader; mount the loader and the
 # upstream wintun.h header into the plugin directory so the autotools
 # build can compile + include them locally.
-cp -u "$repo_root/src/wintun/wintun_loader.h"      "$plugin_dst/"
-cp -u "$repo_root/src/wintun/wintun_loader.c"      "$plugin_dst/"
-cp -u "$repo_root/third_party/wintun/include/wintun.h" "$plugin_dst/"
+copy_if_different "$repo_root/src/wintun/wintun_loader.h"      "$plugin_dst/"
+copy_if_different "$repo_root/src/wintun/wintun_loader.c"      "$plugin_dst/"
+copy_if_different "$repo_root/third_party/wintun/include/wintun.h" "$plugin_dst/"
 
 # Same for the WinDivert loader + header (M7 step 2).
-cp -u "$repo_root/src/windivert/windivert_loader.h"        "$plugin_dst/"
-cp -u "$repo_root/src/windivert/windivert_loader.c"        "$plugin_dst/"
-cp -u "$repo_root/third_party/windivert/include/windivert.h" "$plugin_dst/"
+copy_if_different "$repo_root/src/windivert/windivert_loader.h"        "$plugin_dst/"
+copy_if_different "$repo_root/src/windivert/windivert_loader.c"        "$plugin_dst/"
+copy_if_different "$repo_root/third_party/windivert/include/windivert.h" "$plugin_dst/"
 
 # Patch configure.ac (5 sites, all guarded by a grep marker)
 ca="configure.ac"
@@ -132,6 +142,7 @@ fi
 # GitHub source trees lack ./configure — autoreconf creates it. Also re-run
 # whenever we just patched the autotools inputs.
 if [[ ! -x configure ]] || [[ "${1:-}" == "clean" ]] || [[ $patched -eq 1 ]]; then
+    patched=1
     echo "==> autoreconf"
     autoreconf -i
 
@@ -154,30 +165,53 @@ fi
 #   kernel-wintun displaces kernel-wfp at runtime via plugin config)
 # - openssl as crypto backend
 # - kernel-wintun: our own plugin, mounted above
-echo "==> configure"
-CFLAGS="-g -O2 -Wall -Wno-pointer-sign -Wno-format-security -Wno-format -mno-ms-bitfields" \
-./configure \
-    --prefix="$repo_root/build/charon-install" \
-    --disable-defaults \
-    --enable-monolithic \
-    --enable-static \
-    --enable-svc \
-    --enable-ikev2 --enable-ikev1 \
-    --enable-nonce --enable-pem --enable-pkcs1 \
-    --enable-x509 --enable-pubkey \
-    --enable-openssl \
-    --enable-socket-win \
-    --enable-kernel-wfp --enable-kernel-iph \
-    --enable-kernel-wintun \
-    --enable-eap-identity --enable-eap-mschapv2 \
-    --enable-md4 \
-    --enable-swanctl \
-    --enable-vici \
-    --with-swanctldir=swanctl \
+config_cflags="-g -O2 -Wall -Wno-pointer-sign -Wno-format-security -Wno-format -mno-ms-bitfields"
+config_args=(
+    --prefix="$repo_root/build/charon-install"
+    --disable-defaults
+    --enable-monolithic
+    --enable-static
+    --enable-svc
+    --enable-ikev2 --enable-ikev1
+    --enable-nonce --enable-pem --enable-pkcs1
+    --enable-x509 --enable-pubkey
+    --enable-openssl
+    --enable-socket-win
+    --enable-kernel-wfp --enable-kernel-iph
+    --enable-kernel-wintun
+    --enable-eap-identity --enable-eap-mschapv2
+    --enable-md4
+    --enable-swanctl
+    --enable-vici
+    --with-swanctldir=swanctl
     --with-strongswan-conf=strongswan.conf
+)
+configure_stamp="$src/.dhc-local-configure"
+configure_id=""
+if [[ "${DHC_INCREMENTAL:-}" == 1 ]]; then
+    configure_id=$(
+        {
+            sha256sum configure
+            printf '%s\n' "$config_cflags" "${config_args[@]}" "${CPPFLAGS:-}" "${LDFLAGS:-}" "${CC:-}" "${PKG_CONFIG_PATH:-}" "${PKG_CONFIG_LIBDIR:-}" "$PATH" "${DHC_OPENSSL_FINGERPRINT:-}"
+            gcc --version
+            pacman -Q | LC_ALL=C sort
+        } | sha256sum | cut -d ' ' -f 1
+    )
+fi
+if [[ -n "$configure_id" && "$patched" == 0 && -f Makefile && -x config.status &&
+      -f "$configure_stamp" && "$(cat "$configure_stamp")" == "$configure_id" ]]; then
+    echo "==> reuse configure (local incremental build)"
+else
+    rm -f "$configure_stamp"
+    echo "==> configure"
+    CFLAGS="$config_cflags" ./configure "${config_args[@]}"
+    if [[ -n "$configure_id" ]]; then
+        printf '%s\n' "$configure_id" > "$configure_stamp"
+    fi
+fi
 
 echo "==> make"
-make -j"$(nproc)"
+make -j"${DHC_BUILD_JOBS:-$(nproc)}"
 
 echo "==> make install"
 make install
@@ -216,7 +250,7 @@ fi
 # them to bin/ alongside charon-svc.exe.
 windivert_dll="$repo_root/third_party/windivert/x64/WinDivert.dll"
 windivert_sys="$repo_root/third_party/windivert/x64/WinDivert64.sys"
-if [[ -f "$windivert_dll" && -f "$windivert_sys" ]]; then
+if [[ "${DHC_WINDIVERT_SDK_ONLY:-}" != 1 && -f "$windivert_dll" && -f "$windivert_sys" ]]; then
     echo "==> deploy WinDivert.dll + WinDivert64.sys"
     cp -u "$windivert_dll" "$prefix/bin/WinDivert.dll"
     cp -u "$windivert_sys" "$prefix/bin/WinDivert64.sys"

@@ -13,10 +13,12 @@ pacman -S --needed --noconfirm \
     git \
     base-devel \
     mingw-w64-x86_64-toolchain \
+    mingw-w64-x86_64-make \
     mingw-w64-x86_64-cmake \
     mingw-w64-x86_64-pkgconf \
     mingw-w64-x86_64-qt6-base \
     mingw-w64-x86_64-qt6-tools \
+    mingw-w64-x86_64-qt6-svg \
     mingw-w64-x86_64-openssl \
     mingw-w64-x86_64-gmp \
     autoconf \

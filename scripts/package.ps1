@@ -75,6 +75,7 @@ if (-not (Test-Path (Join-Path $srcBin  'charon-svc.exe'))) { throw 'charon-svc.
 if (-not (Test-Path (Join-Path $srcSbin 'swanctl.exe')))    { throw 'swanctl.exe missing -- build incomplete.' }
 if (-not (Test-Path (Join-Path $srcGui  'dhc-vpn.exe')))   { throw 'dhc-vpn.exe missing -- build the GUI first.' }
 if (-not (Test-Path (Join-Path $srcBin  'wintun.dll')))     { throw 'wintun.dll missing in bin/ -- check build-charon.sh.' }
+if (-not (Test-Path (Join-Path $srcBin  'WinDivert.dll'))) { throw 'WinDivert.dll missing in bin/ -- WinDivert runtime incomplete.' }
 if (-not (Test-Path (Join-Path $srcBin  'WinDivert64.sys'))){ throw 'WinDivert64.sys missing in bin/ -- check build-charon.sh.' }
 
 if (-not (Test-Path -LiteralPath $provider -PathType Leaf)) { throw 'OpenSSL legacy provider missing -- rebuild charon.' }
