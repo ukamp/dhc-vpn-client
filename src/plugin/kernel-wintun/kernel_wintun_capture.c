@@ -50,7 +50,7 @@ kernel_wintun_capture_t *wintun_capture = NULL;
  * receiving IKE on its UDP socket as today.
  */
 static const char *FILTER_ESP_IN_UDP =
-    "inbound and ip and udp.DstPort == 4500 and "
+    "inbound and (ip or ipv6) and udp.DstPort == 4500 and "
     "udp.PayloadLength >= 4 and "
     "(udp.Payload[0] != 0 or udp.Payload[1] != 0 or "
     " udp.Payload[2] != 0 or udp.Payload[3] != 0)";
@@ -65,6 +65,7 @@ static job_requeue_t handle_capture(private_kernel_wintun_capture_t *this)
     WINDIVERT_ADDRESS addr;
     UINT pkt_len = 0;
     PWINDIVERT_IPHDR  ip4 = NULL;
+    PWINDIVERT_IPV6HDR ip6 = NULL;
     PWINDIVERT_UDPHDR udp = NULL;
     PVOID payload = NULL;
     UINT  payload_len = 0;
@@ -94,25 +95,37 @@ static job_requeue_t handle_capture(private_kernel_wintun_capture_t *this)
     }
 
     if (!WinDivertHelperParsePacket_p(pkt, pkt_len,
-            &ip4, NULL, NULL, NULL, NULL, NULL, &udp,
+            &ip4, &ip6, NULL, NULL, NULL, NULL, &udp,
             &payload, &payload_len, NULL, NULL))
     {
         DBG1(DBG_NET, "kernel-wintun-capture: parse failed (%u bytes)", pkt_len);
         return JOB_REQUEUE_DIRECT;
     }
-    if (!ip4 || !udp || !payload || payload_len < 4)
+    if ((!ip4 && !ip6) || !udp || !payload || payload_len < 4)
     {
         return JOB_REQUEUE_DIRECT;
     }
 
     /* Build host_t with port 4500 (from the UDP header). The port is what
      * tells libipsec / esp_packet that this is NAT-T-encapsulated ESP. */
-    src = host_create_from_chunk(AF_INET,
-        chunk_create((u_char*)&ip4->SrcAddr, sizeof(ip4->SrcAddr)),
-        ntohs(udp->SrcPort));
-    dst = host_create_from_chunk(AF_INET,
-        chunk_create((u_char*)&ip4->DstAddr, sizeof(ip4->DstAddr)),
-        ntohs(udp->DstPort));
+    if (ip4)
+    {
+        src = host_create_from_chunk(AF_INET,
+            chunk_create((u_char*)&ip4->SrcAddr, sizeof(ip4->SrcAddr)),
+            ntohs(udp->SrcPort));
+        dst = host_create_from_chunk(AF_INET,
+            chunk_create((u_char*)&ip4->DstAddr, sizeof(ip4->DstAddr)),
+            ntohs(udp->DstPort));
+    }
+    else
+    {
+        src = host_create_from_chunk(AF_INET6,
+            chunk_create((u_char*)&ip6->SrcAddr, sizeof(ip6->SrcAddr)),
+            ntohs(udp->SrcPort));
+        dst = host_create_from_chunk(AF_INET6,
+            chunk_create((u_char*)&ip6->DstAddr, sizeof(ip6->DstAddr)),
+            ntohs(udp->DstPort));
+    }
     if (!src || !dst)
     {
         DESTROY_IF(src);
