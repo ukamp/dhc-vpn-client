@@ -270,7 +270,10 @@ kernel_wintun_capture_t *kernel_wintun_capture_create(void)
         "%s.plugins.kernel-wintun.native_esp_peer", NULL, lib->ns);
     if (peer && *peer)
     {
-        host_t *h = host_create_from_string(peer, 0);
+        char *peer_copy = strdup(peer);
+        host_t *h = peer_copy ? host_create_from_string(peer_copy, 0) : NULL;
+        free(peer_copy);
+
         if (h && h->get_family(h) == AF_INET6 && !h->is_anyaddr(h))
         {
             snprintf(filter, sizeof(filter),
