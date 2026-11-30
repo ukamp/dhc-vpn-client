@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force a clean strongSwan build'
+        required: false
+        default: false
+        type: boolean
 
 defaults:
   run:
@@ -45,19 +51,56 @@ jobs:
             gettext-devel
             unzip
 
-      - name: Cache third_party (strongSwan source + Wintun + WinDivert)
+      - name: Restore third_party dependencies
         id: cache-deps
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: third_party
-          key: third_party-${{ runner.os }}-${{ hashFiles('scripts/fetch-deps.sh') }}
+          key: third_party-v2-${{ runner.os }}-${{ hashFiles('scripts/fetch-deps.sh') }}
 
       - name: Fetch external dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: ./scripts/fetch-deps.sh
 
+      - name: Save third_party dependencies
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: third_party
+          key: ${{ steps.cache-deps.outputs.cache-primary-key }}
+
+      - name: Generate strongSwan build environment fingerprint
+        id: charon-env
+        run: |
+          fingerprint=$(pacman -Q | LC_ALL=C sort | sha256sum | cut -d ' ' -f1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compiled strongSwan
+        id: cache-charon
+        if: ${{ !inputs.force_rebuild }}
+        uses: actions/cache/restore@v4
+        with:
+          path: build/charon-install
+          key: charon-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.charon-env.outputs.fingerprint }}-${{ hashFiles('src/plugin/**', 'src/wintun/**', 'src/windivert/**', 'patches/**', 'scripts/build-charon.sh', 'scripts/fetch-deps.sh', 'scripts/deploy-mingw-deps.sh') }}
+
       - name: Build charon-svc
+        if: steps.cache-charon.outputs.cache-hit != 'true'
         run: ./scripts/build-charon.sh
+
+      - name: Save compiled strongSwan
+        if: ${{ success() && !inputs.force_rebuild && steps.cache-charon.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/charon-install
+          key: ${{ steps.cache-charon.outputs.cache-primary-key }}
+
+      - name: Upload compiled strongSwan
+        uses: actions/upload-artifact@v4
+        with:
+          name: charon-build-${{ github.sha }}
+          path: build/charon-install/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: CMake configure (GUI + spike tools)
         run: cmake -S . -B build -G "MinGW Makefiles"
