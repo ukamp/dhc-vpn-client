@@ -129,6 +129,11 @@ CALLBACK(send_esp, void,
 CALLBACK(receiver_esp_cb, void,
     void *data, packet_t *packet)
 {
+    if (!kernel_wintun_capture_owns_udp(packet))
+    {
+        packet->destroy(packet);
+        return;
+    }
     DBG2(DBG_NET, "kernel-wintun: ESP packet received, queueing for libipsec");
     ipsec->processor->queue_inbound(ipsec->processor,
                                     esp_packet_create_from_packet(packet));

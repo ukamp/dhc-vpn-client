@@ -28,9 +28,6 @@ struct kernel_wintun_capture_t {
     void (*destroy)(kernel_wintun_capture_t *this);
 };
 
-/** Single instance, set by create() / NULLed by destroy(). */
-extern kernel_wintun_capture_t *wintun_capture;
-
 /**
  * Create the capture singleton. Loads WinDivert.dll, opens a NETWORK-layer
  * handle with an ESP-in-UDP filter, spawns the worker job. Returns NULL on
@@ -41,8 +38,17 @@ kernel_wintun_capture_t *kernel_wintun_capture_create(void);
 /** Send native IPv6 ESP without taking ownership of packet. */
 bool kernel_wintun_send_native(packet_t *packet);
 
-/** Register/remove negotiated native ESP endpoints and SPI. */
-bool kernel_wintun_native_add(host_t *src, host_t *dst, uint32_t spi, bool inbound);
-void kernel_wintun_native_remove(host_t *src, host_t *dst, uint32_t spi);
+/** Whether the active capture can send and receive native IPv6 ESP. */
+bool kernel_wintun_capture_native_active(void);
+
+bool kernel_wintun_capture_supports_native(host_t *local, host_t *remote);
+
+/** Check ownership of ESP-in-UDP delivered by the IKE socket. */
+bool kernel_wintun_capture_owns_udp(packet_t *packet);
+
+/** Register/remove ESP ownership for the installed endpoints and SPI. */
+bool kernel_wintun_capture_add_sa(host_t *src, host_t *dst, uint32_t spi,
+                                 bool inbound, bool encap);
+void kernel_wintun_capture_remove_sa(host_t *src, host_t *dst, uint32_t spi);
 
 #endif /* KERNEL_WINTUN_CAPTURE_H_ */
