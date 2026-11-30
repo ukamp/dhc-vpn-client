@@ -38,13 +38,87 @@ struct private_kernel_wintun_capture_t {
     HANDLE handle;
 
     HANDLE send_handle;
-    host_t *native_peer;
+
 
     /** Worker is exiting; set by cancel_worker / destroy. */
     bool stopping;
 };
 
 kernel_wintun_capture_t *wintun_capture = NULL;
+
+/* SPI is stored in network byte order, as supplied by kernel_ipsec_t. */
+typedef struct native_sa_t native_sa_t;
+struct native_sa_t {
+    native_sa_t *next;
+    host_t *src, *dst;
+    uint32_t spi;
+    bool inbound;
+};
+static SRWLOCK native_lock = SRWLOCK_INIT;
+static native_sa_t *native_sas;
+
+static bool sa_matches(native_sa_t *sa, host_t *src, host_t *dst, uint32_t spi)
+{
+    return sa->spi == spi && src->ip_equals(src, sa->src) &&
+           dst->ip_equals(dst, sa->dst);
+}
+
+static bool native_match(host_t *src, host_t *dst, chunk_t data, bool inbound)
+{
+    native_sa_t *sa;
+    uint32_t spi;
+    bool found = FALSE;
+    if (data.len < 8) { return FALSE; }
+    memcpy(&spi, data.ptr, sizeof(spi));
+    AcquireSRWLockShared(&native_lock);
+    for (sa = native_sas; sa; sa = sa->next)
+    {
+        if (sa->inbound == inbound && sa_matches(sa, src, dst, spi))
+        { found = TRUE; break; }
+    }
+    ReleaseSRWLockShared(&native_lock);
+    return found;
+}
+
+bool kernel_wintun_native_add(host_t *src, host_t *dst, uint32_t spi, bool inbound)
+{
+    native_sa_t *sa = calloc(1, sizeof(*sa)), *cur;
+    if (!sa) { return FALSE; }
+    sa->src = src->clone(src);
+    sa->dst = dst->clone(dst);
+    sa->spi = spi;
+    sa->inbound = inbound;
+    AcquireSRWLockExclusive(&native_lock);
+    for (cur = native_sas; cur; cur = cur->next)
+    {
+        if (cur->inbound == inbound && sa_matches(cur, src, dst, spi))
+        {
+            ReleaseSRWLockExclusive(&native_lock);
+            sa->src->destroy(sa->src); sa->dst->destroy(sa->dst); free(sa);
+            return TRUE;
+        }
+    }
+    sa->next = native_sas;
+    native_sas = sa;
+    ReleaseSRWLockExclusive(&native_lock);
+    return TRUE;
+}
+
+void kernel_wintun_native_remove(host_t *src, host_t *dst, uint32_t spi)
+{
+    native_sa_t **link, *sa;
+    AcquireSRWLockExclusive(&native_lock);
+    for (link = &native_sas; (sa = *link); )
+    {
+        if (!src || sa_matches(sa, src, dst, spi))
+        {
+            *link = sa->next;
+            sa->src->destroy(sa->src); sa->dst->destroy(sa->dst); free(sa);
+        }
+        else { link = &sa->next; }
+    }
+    ReleaseSRWLockExclusive(&native_lock);
+}
 
 /**
  * Filter: only inbound UDP/4500 with a non-zero first 4 bytes (= ESP-in-UDP
@@ -138,6 +212,20 @@ static job_requeue_t handle_capture(private_kernel_wintun_capture_t *this)
         return JOB_REQUEUE_DIRECT;
     }
 
+    if (!udp && !native_match(src, dst,
+            chunk_create((u_char*)payload, payload_len), TRUE))
+    {
+        UINT sent = 0;
+        /* Unowned ESP must continue through the Windows network stack. */
+        if (!WinDivertSend_p(this->send_handle, pkt, pkt_len, &sent, &addr))
+        {
+            DBG1(DBG_NET, "kernel-wintun: ESP reinjection failed: %lu", GetLastError());
+        }
+        src->destroy(src);
+        dst->destroy(dst);
+        return JOB_REQUEUE_DIRECT;
+    }
+
     DBG2(DBG_NET, "kernel-wintun-capture: ESP %#H -> %#H (%u bytes), queueing",
          src, dst, payload_len);
 
@@ -151,7 +239,7 @@ static job_requeue_t handle_capture(private_kernel_wintun_capture_t *this)
     return JOB_REQUEUE_DIRECT;
 }
 
-/* Native ESP is experimental and limited to the configured IPv6 peer. */
+/* Native ESP is limited to registered outbound SAs. */
 bool kernel_wintun_send_native(packet_t *packet)
 {
     private_kernel_wintun_capture_t *this =
@@ -166,7 +254,7 @@ bool kernel_wintun_send_native(packet_t *packet)
 
     if (!this || this->send_handle == INVALID_HANDLE_VALUE ||
         src->get_family(src) != AF_INET6 || dst->get_family(dst) != AF_INET6 ||
-        !this->native_peer || !dst->ip_equals(dst, this->native_peer) ||
+        !native_match(src, dst, data, FALSE) ||
         data.len < 8 || data.len > 65535 - 40)
     {
         return FALSE;
@@ -236,7 +324,7 @@ METHOD(kernel_wintun_capture_t, destroy_, void,
     {
         WinDivertClose_p(this->send_handle);
     }
-    DESTROY_IF(this->native_peer);
+    kernel_wintun_native_remove(NULL, NULL, 0);
     windivert_unload();
     wintun_capture = NULL;
     free(this);
@@ -246,7 +334,7 @@ kernel_wintun_capture_t *kernel_wintun_capture_create(void)
 {
     private_kernel_wintun_capture_t *this;
     DWORD le;
-    const char *peer;
+    bool native;
     char filter[512];
 
     le = windivert_load();
@@ -266,37 +354,25 @@ kernel_wintun_capture_t *kernel_wintun_capture_create(void)
         .send_handle = INVALID_HANDLE_VALUE,
     );
 
-    peer = lib->settings->get_str(lib->settings,
-        "%s.plugins.kernel-wintun.native_esp_peer", NULL, lib->ns);
-    if (peer && *peer)
+    native = lib->settings->get_bool(lib->settings,
+        "%s.plugins.kernel-wintun.native_esp", FALSE, lib->ns);
+    if (native)
     {
-        char *peer_copy = strdup(peer);
-        host_t *h = peer_copy ? host_create_from_string(peer_copy, 0) : NULL;
-        free(peer_copy);
-
-        if (h && h->get_family(h) == AF_INET6 && !h->is_anyaddr(h))
+        snprintf(filter, sizeof(filter),
+            "(%s) or (inbound and ipv6 and ipv6.NextHdr == 50)",
+            FILTER_ESP_IN_UDP);
+        this->send_handle = WinDivertOpen_p("false", WINDIVERT_LAYER_NETWORK,
+                                           0, WINDIVERT_FLAG_SEND_ONLY);
+        if (this->send_handle != INVALID_HANDLE_VALUE)
         {
-            snprintf(filter, sizeof(filter),
-                "(%s) or (inbound and ipv6 and ipv6.NextHdr == 50 and ipv6.SrcAddr == %s)",
-                FILTER_ESP_IN_UDP, peer);
-            this->send_handle = WinDivertOpen_p("false", WINDIVERT_LAYER_NETWORK,
-                                               0, WINDIVERT_FLAG_SEND_ONLY);
-            if (this->send_handle != INVALID_HANDLE_VALUE)
+            this->handle = WinDivertOpen_p(filter, WINDIVERT_LAYER_NETWORK,
+                                           0, WINDIVERT_FLAG_RECV_ONLY);
+            if (this->handle == INVALID_HANDLE_VALUE)
             {
-                this->handle = WinDivertOpen_p(filter, WINDIVERT_LAYER_NETWORK,
-                                               0, WINDIVERT_FLAG_RECV_ONLY);
-                if (this->handle != INVALID_HANDLE_VALUE)
-                {
-                    this->native_peer = h->clone(h);
-                }
-                else
-                {
-                    WinDivertClose_p(this->send_handle);
-                    this->send_handle = INVALID_HANDLE_VALUE;
-                }
+                WinDivertClose_p(this->send_handle);
+                this->send_handle = INVALID_HANDLE_VALUE;
             }
         }
-        DESTROY_IF(h);
         if (this->handle == INVALID_HANDLE_VALUE)
         {
             DBG1(DBG_KNL, "kernel-wintun: native ESP unavailable, using UDP only");

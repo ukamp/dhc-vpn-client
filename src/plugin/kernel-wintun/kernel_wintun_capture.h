@@ -41,4 +41,8 @@ kernel_wintun_capture_t *kernel_wintun_capture_create(void);
 /** Send native IPv6 ESP without taking ownership of packet. */
 bool kernel_wintun_send_native(packet_t *packet);
 
+/** Register/remove negotiated native ESP endpoints and SPI. */
+bool kernel_wintun_native_add(host_t *src, host_t *dst, uint32_t spi, bool inbound);
+void kernel_wintun_native_remove(host_t *src, host_t *dst, uint32_t spi);
+
 #endif /* KERNEL_WINTUN_CAPTURE_H_ */
