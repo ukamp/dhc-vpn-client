@@ -44,6 +44,13 @@ jobs:
             gperf
             gettext-devel
             unzip
+            curl
+
+      - name: Pin OpenSSL 3.6.5
+        run: |
+          pacman -U --noconfirm https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-openssl-3.6.5-1-any.pkg.tar.zst
+          pacman -Q mingw-w64-x86_64-openssl
+          openssl version
 
       - name: Cache third_party (strongSwan source + Wintun + WinDivert)
         id: cache-deps
@@ -54,10 +61,22 @@ jobs:
 
       - name: Fetch external dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
-        run: ./scripts/fetch-deps.sh
+        run: |
+          type -a curl
+          /mingw64/bin/curl.exe --version || true
+          /usr/bin/curl.exe --version
+          export PATH="/usr/bin:$PATH"
+          hash -r
+          bash -x ./scripts/fetch-deps.sh
 
       - name: Build charon-svc
         run: ./scripts/build-charon.sh
+
+      - name: Restore OpenSSL for GUI build
+        run: |
+          pacman -S --noconfirm mingw-w64-x86_64-openssl
+          openssl version
+          cmake --version
 
       - name: CMake configure (GUI + spike tools)
         run: cmake -S . -B build -G "MinGW Makefiles"
