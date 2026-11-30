@@ -317,8 +317,8 @@ METHOD(kernel_ipsec_t, del_sa, status_t,
 	private_kernel_wintun_ipsec_t *this, kernel_ipsec_sa_id_t *id,
 	kernel_ipsec_del_sa_t *data)
 {
-	status_t status = ipsec->sas->del_sa(ipsec->sas, id->src, id->dst, id->spi,
-								  data->cpi, id->mark);
+         status_t status = ipsec->sas->del_sa(ipsec->sas, id->src, id->dst, id->spi,
+                                  id->proto, data->cpi, id->mark);
 	if (status == SUCCESS || status == NOT_FOUND)
 	{
 		kernel_wintun_native_remove(id->src, id->dst, id->spi);
