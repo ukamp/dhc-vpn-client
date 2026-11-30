@@ -20,6 +20,7 @@
 
 #include "kernel_wintun_ipsec.h"
 #include "kernel_wintun_router.h"
+#include "kernel_wintun_capture.h"
 
 #include <library.h>
 #include <ipsec.h>
@@ -272,6 +273,7 @@ METHOD(kernel_ipsec_t, add_sa, status_t,
 	private_kernel_wintun_ipsec_t *this, kernel_ipsec_sa_id_t *id,
 	kernel_ipsec_add_sa_t *data)
 {
+	status_t status;
 	if (!data->encap && (!lib->get(lib, "kernel-wintun-esp-handler") ||
         id->src->get_family(id->src) != AF_INET6 ||
         id->dst->get_family(id->dst) != AF_INET6))
@@ -280,11 +282,19 @@ METHOD(kernel_ipsec_t, add_sa, status_t,
 			 "supported");
 		return FAILED;
 	}
-	return ipsec->sas->add_sa(ipsec->sas, id->src, id->dst, id->spi, id->proto,
+	status = ipsec->sas->add_sa(ipsec->sas, id->src, id->dst, id->spi, id->proto,
 					data->reqid, id->mark, data->tfc, data->lifetime,
 					data->enc_alg, data->enc_key, data->int_alg, data->int_key,
 					data->mode, data->ipcomp, data->cpi, data->initiator,
 					data->encap, data->esn, data->inbound, data->update);
+	if (status == SUCCESS && !data->encap &&
+		!kernel_wintun_native_add(id->src, id->dst, id->spi, data->inbound))
+	{
+		ipsec->sas->del_sa(ipsec->sas, id->src, id->dst, id->spi,
+						   id->proto, data->cpi, id->mark);
+		return FAILED;
+	}
+	return status;
 }
 
 METHOD(kernel_ipsec_t, update_sa, status_t,
@@ -307,14 +317,24 @@ METHOD(kernel_ipsec_t, del_sa, status_t,
 	private_kernel_wintun_ipsec_t *this, kernel_ipsec_sa_id_t *id,
 	kernel_ipsec_del_sa_t *data)
 {
-	return ipsec->sas->del_sa(ipsec->sas, id->src, id->dst, id->spi, id->proto,
-							  data->cpi, id->mark);
+	status_t status = ipsec->sas->del_sa(ipsec->sas, id->src, id->dst, id->spi,
+								  data->cpi, id->mark);
+	if (status == SUCCESS || status == NOT_FOUND)
+	{
+		kernel_wintun_native_remove(id->src, id->dst, id->spi);
+	}
+	return status;
 }
 
 METHOD(kernel_ipsec_t, flush_sas, status_t,
 	private_kernel_wintun_ipsec_t *this)
 {
-	return ipsec->sas->flush_sas(ipsec->sas);
+	status_t status = ipsec->sas->flush_sas(ipsec->sas);
+    if (status == SUCCESS)
+    {
+        kernel_wintun_native_remove(NULL, NULL, 0);
+    }
+    return status;
 }
 
 /**
