@@ -1,5 +1,5 @@
 /*
- * kernel-wintun ipsec — implements kernel_ipsec_t for userspace ESP on
+ * kernel-wintun ipsec â€” implements kernel_ipsec_t for userspace ESP on
  * Windows. Derived from src/libcharon/plugins/kernel_libipsec/
  * kernel_libipsec_ipsec.c (strongSwan 6.0.6); only identifier renames and
  * settings-key changes; behaviour is identical.
@@ -47,6 +47,8 @@ struct private_kernel_wintun_ipsec_t {
 	 * Mutex to lock access to various lists
 	 */
 	mutex_t *mutex;
+	/** Serialize SAD and capture ownership mutations. */
+	mutex_t *sa_mutex;
 
 	/**
 	 * List of installed policies (policy_entry_t)
@@ -251,8 +253,8 @@ METHOD(kernel_ipsec_t, get_features, kernel_feature_t,
 	private_kernel_wintun_ipsec_t *this)
 {
 	return KERNEL_ESP_V3_TFC | KERNEL_SA_USE_TIME |
-			(!lib->get(lib, "kernel-wintun-esp-handler") ?
-             KERNEL_REQUIRE_UDP_ENCAPSULATION : 0);
+		   (kernel_wintun_capture_native_active() ? 0 :
+			KERNEL_REQUIRE_UDP_ENCAPSULATION);
 }
 
 METHOD(kernel_ipsec_t, get_spi, status_t,
@@ -274,26 +276,28 @@ METHOD(kernel_ipsec_t, add_sa, status_t,
 	kernel_ipsec_add_sa_t *data)
 {
 	status_t status;
-	if (!data->encap && (!lib->get(lib, "kernel-wintun-esp-handler") ||
-        id->src->get_family(id->src) != AF_INET6 ||
-        id->dst->get_family(id->dst) != AF_INET6))
+	if (id->proto == IPPROTO_ESP && !data->encap &&
+		!kernel_wintun_capture_supports_native(
+			data->inbound ? id->dst : id->src, data->inbound ? id->src : id->dst))
 	{
-		DBG1(DBG_ESP, "failed to add SAD entry: only UDP encapsulation is "
-			 "supported");
+		DBG1(DBG_ESP, "cannot install unencapsulated ESP: native IPv6 capture requires an active IPv6 path (use encap = yes for UDP)");
 		return FAILED;
 	}
+	this->sa_mutex->lock(this->sa_mutex);
 	status = ipsec->sas->add_sa(ipsec->sas, id->src, id->dst, id->spi, id->proto,
 					data->reqid, id->mark, data->tfc, data->lifetime,
 					data->enc_alg, data->enc_key, data->int_alg, data->int_key,
 					data->mode, data->ipcomp, data->cpi, data->initiator,
 					data->encap, data->esn, data->inbound, data->update);
-	if (status == SUCCESS && !data->encap &&
-		!kernel_wintun_native_add(id->src, id->dst, id->spi, data->inbound))
+	if (status == SUCCESS && id->proto == IPPROTO_ESP &&
+		!kernel_wintun_capture_add_sa(id->src, id->dst, id->spi,
+									 data->inbound, data->encap))
 	{
 		ipsec->sas->del_sa(ipsec->sas, id->src, id->dst, id->spi,
 						   id->proto, data->cpi, id->mark);
-		return FAILED;
+		status = FAILED;
 	}
+	this->sa_mutex->unlock(this->sa_mutex);
 	return status;
 }
 
@@ -317,24 +321,32 @@ METHOD(kernel_ipsec_t, del_sa, status_t,
 	private_kernel_wintun_ipsec_t *this, kernel_ipsec_sa_id_t *id,
 	kernel_ipsec_del_sa_t *data)
 {
-         status_t status = ipsec->sas->del_sa(ipsec->sas, id->src, id->dst, id->spi,
-                                  id->proto, data->cpi, id->mark);
-	if (status == SUCCESS || status == NOT_FOUND)
+	status_t status;
+
+	this->sa_mutex->lock(this->sa_mutex);
+	status = ipsec->sas->del_sa(ipsec->sas, id->src, id->dst, id->spi,
+							   id->proto, data->cpi, id->mark);
+	if (id->proto == IPPROTO_ESP && (status == SUCCESS || status == NOT_FOUND))
 	{
-		kernel_wintun_native_remove(id->src, id->dst, id->spi);
+		kernel_wintun_capture_remove_sa(id->src, id->dst, id->spi);
 	}
+	this->sa_mutex->unlock(this->sa_mutex);
 	return status;
 }
 
 METHOD(kernel_ipsec_t, flush_sas, status_t,
 	private_kernel_wintun_ipsec_t *this)
 {
-	status_t status = ipsec->sas->flush_sas(ipsec->sas);
-    if (status == SUCCESS)
-    {
-        kernel_wintun_native_remove(NULL, NULL, 0);
-    }
-    return status;
+	status_t status;
+
+	this->sa_mutex->lock(this->sa_mutex);
+	status = ipsec->sas->flush_sas(ipsec->sas);
+	if (status == SUCCESS)
+	{
+		kernel_wintun_capture_remove_sa(NULL, NULL, 0);
+	}
+	this->sa_mutex->unlock(this->sa_mutex);
+	return status;
 }
 
 /**
@@ -725,6 +737,7 @@ METHOD(kernel_ipsec_t, destroy, void,
 	this->policies->destroy_function(this->policies, (void*)policy_entry_destroy);
 	this->excludes->destroy(this->excludes);
 	this->mutex->destroy(this->mutex);
+	this->sa_mutex->destroy(this->sa_mutex);
 	free(this);
 }
 
@@ -760,6 +773,7 @@ kernel_wintun_ipsec_t *kernel_wintun_ipsec_create()
 			.acquire = acquire,
 		},
 		.mutex = mutex_create(MUTEX_TYPE_DEFAULT),
+		.sa_mutex = mutex_create(MUTEX_TYPE_DEFAULT),
 		.policies = linked_list_create(),
 		.excludes = linked_list_create(),
 		.allow_peer_ts = lib->settings->get_bool(lib->settings,
