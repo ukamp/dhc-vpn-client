@@ -37,6 +37,9 @@ struct private_kernel_wintun_capture_t {
     /** WinDivert handle, INVALID_HANDLE_VALUE when closed. */
     HANDLE handle;
 
+    HANDLE send_handle;
+    host_t *native_peer;
+
     /** Worker is exiting; set by cancel_worker / destroy. */
     bool stopping;
 };
@@ -69,6 +72,7 @@ static job_requeue_t handle_capture(private_kernel_wintun_capture_t *this)
     PWINDIVERT_UDPHDR udp = NULL;
     PVOID payload = NULL;
     UINT  payload_len = 0;
+    UINT8 protocol = 0;
     host_t *src, *dst;
     chunk_t data;
     packet_t *packet;
@@ -95,36 +99,37 @@ static job_requeue_t handle_capture(private_kernel_wintun_capture_t *this)
     }
 
     if (!WinDivertHelperParsePacket_p(pkt, pkt_len,
-            &ip4, &ip6, NULL, NULL, NULL, NULL, &udp,
+            &ip4, &ip6, &protocol, NULL, NULL, NULL, &udp,
             &payload, &payload_len, NULL, NULL))
     {
         DBG1(DBG_NET, "kernel-wintun-capture: parse failed (%u bytes)", pkt_len);
         return JOB_REQUEUE_DIRECT;
     }
-    if ((!ip4 && !ip6) || !udp || !payload || payload_len < 4)
+    if ((!ip4 && !ip6) || !payload || payload_len < 8 ||
+        (!udp && !(ip6 && protocol == 50 &&
+                   this->send_handle != INVALID_HANDLE_VALUE)))
     {
         return JOB_REQUEUE_DIRECT;
     }
 
-    /* Build host_t with port 4500 (from the UDP header). The port is what
-     * tells libipsec / esp_packet that this is NAT-T-encapsulated ESP. */
+    /* UDP ports identify NAT-T; native ESP uses port zero. */
     if (ip4)
     {
         src = host_create_from_chunk(AF_INET,
             chunk_create((u_char*)&ip4->SrcAddr, sizeof(ip4->SrcAddr)),
-            ntohs(udp->SrcPort));
+            udp ? ntohs(udp->SrcPort) : 0);
         dst = host_create_from_chunk(AF_INET,
             chunk_create((u_char*)&ip4->DstAddr, sizeof(ip4->DstAddr)),
-            ntohs(udp->DstPort));
+            udp ? ntohs(udp->DstPort) : 0);
     }
     else
     {
         src = host_create_from_chunk(AF_INET6,
             chunk_create((u_char*)&ip6->SrcAddr, sizeof(ip6->SrcAddr)),
-            ntohs(udp->SrcPort));
+            udp ? ntohs(udp->SrcPort) : 0);
         dst = host_create_from_chunk(AF_INET6,
             chunk_create((u_char*)&ip6->DstAddr, sizeof(ip6->DstAddr)),
-            ntohs(udp->DstPort));
+            udp ? ntohs(udp->DstPort) : 0);
     }
     if (!src || !dst)
     {
@@ -144,6 +149,53 @@ static job_requeue_t handle_capture(private_kernel_wintun_capture_t *this)
     ipsec->processor->queue_inbound(ipsec->processor,
                                     esp_packet_create_from_packet(packet));
     return JOB_REQUEUE_DIRECT;
+}
+
+/* Native ESP is experimental and limited to the configured IPv6 peer. */
+bool kernel_wintun_send_native(packet_t *packet)
+{
+    private_kernel_wintun_capture_t *this =
+        (private_kernel_wintun_capture_t*)wintun_capture;
+    host_t *src = packet->get_source(packet);
+    host_t *dst = packet->get_destination(packet);
+    chunk_t data = packet->get_data(packet), a, b;
+    BYTE *buf;
+    WINDIVERT_ADDRESS addr = {0};
+    UINT sent = 0;
+    bool ok;
+
+    if (!this || this->send_handle == INVALID_HANDLE_VALUE ||
+        src->get_family(src) != AF_INET6 || dst->get_family(dst) != AF_INET6 ||
+        !this->native_peer || !dst->ip_equals(dst, this->native_peer) ||
+        data.len < 8 || data.len > 65535 - 40)
+    {
+        return FALSE;
+    }
+    a = src->get_address(src);
+    b = dst->get_address(dst);
+    buf = calloc(1, 40 + data.len);
+    if (!buf)
+    {
+        return FALSE;
+    }
+    buf[0] = 0x60;
+    buf[4] = data.len >> 8;
+    buf[5] = data.len & 0xff;
+    buf[6] = 50; /* ESP */
+    buf[7] = 64;
+    memcpy(buf + 8, a.ptr, 16);
+    memcpy(buf + 24, b.ptr, 16);
+    memcpy(buf + 40, data.ptr, data.len);
+    addr.Layer = WINDIVERT_LAYER_NETWORK;
+    addr.Outbound = 1;
+    addr.IPv6 = 1;
+    ok = WinDivertSend_p(this->send_handle, buf, 40 + data.len, &sent, &addr);
+    if (!ok)
+    {
+        DBG1(DBG_NET, "kernel-wintun: native ESP send failed: %lu", GetLastError());
+    }
+    free(buf);
+    return ok && sent == 40 + data.len;
 }
 
 /**
@@ -179,6 +231,12 @@ METHOD(kernel_wintun_capture_t, destroy_, void,
         }
         this->handle = INVALID_HANDLE_VALUE;
     }
+    lib->set(lib, "kernel-wintun-esp-handler", NULL);
+    if (this->send_handle != INVALID_HANDLE_VALUE)
+    {
+        WinDivertClose_p(this->send_handle);
+    }
+    DESTROY_IF(this->native_peer);
     windivert_unload();
     wintun_capture = NULL;
     free(this);
@@ -188,6 +246,8 @@ kernel_wintun_capture_t *kernel_wintun_capture_create(void)
 {
     private_kernel_wintun_capture_t *this;
     DWORD le;
+    const char *peer;
+    char filter[512];
 
     le = windivert_load();
     if (le != 0)
@@ -203,11 +263,48 @@ kernel_wintun_capture_t *kernel_wintun_capture_create(void)
             .destroy = _destroy_,
         },
         .handle = INVALID_HANDLE_VALUE,
+        .send_handle = INVALID_HANDLE_VALUE,
     );
 
-    this->handle = WinDivertOpen_p(FILTER_ESP_IN_UDP,
+    peer = lib->settings->get_str(lib->settings,
+        "%s.plugins.kernel-wintun.native_esp_peer", NULL, lib->ns);
+    if (peer && *peer)
+    {
+        host_t *h = host_create_from_string(peer, 0);
+        if (h && h->get_family(h) == AF_INET6 && !h->is_anyaddr(h))
+        {
+            snprintf(filter, sizeof(filter),
+                "(%s) or (inbound and ipv6 and ipv6.NextHdr == 50 and ipv6.SrcAddr == %s)",
+                FILTER_ESP_IN_UDP, peer);
+            this->send_handle = WinDivertOpen_p("false", WINDIVERT_LAYER_NETWORK,
+                                               0, WINDIVERT_FLAG_SEND_ONLY);
+            if (this->send_handle != INVALID_HANDLE_VALUE)
+            {
+                this->handle = WinDivertOpen_p(filter, WINDIVERT_LAYER_NETWORK,
+                                               0, WINDIVERT_FLAG_RECV_ONLY);
+                if (this->handle != INVALID_HANDLE_VALUE)
+                {
+                    this->native_peer = h->clone(h);
+                }
+                else
+                {
+                    WinDivertClose_p(this->send_handle);
+                    this->send_handle = INVALID_HANDLE_VALUE;
+                }
+            }
+        }
+        DESTROY_IF(h);
+        if (this->handle == INVALID_HANDLE_VALUE)
+        {
+            DBG1(DBG_KNL, "kernel-wintun: native ESP unavailable, using UDP only");
+        }
+    }
+    if (this->handle == INVALID_HANDLE_VALUE)
+    {
+        this->handle = WinDivertOpen_p(FILTER_ESP_IN_UDP,
                                    WINDIVERT_LAYER_NETWORK, 0,
                                    WINDIVERT_FLAG_RECV_ONLY);
+    }
     if (this->handle == INVALID_HANDLE_VALUE)
     {
         DWORD e = GetLastError();
@@ -228,5 +325,10 @@ kernel_wintun_capture_t *kernel_wintun_capture_create(void)
                                     (callback_job_cancel_t)cancel_worker));
 
     wintun_capture = &this->public;
+    if (this->send_handle != INVALID_HANDLE_VALUE)
+    {
+        lib->set(lib, "kernel-wintun-esp-handler", wintun_capture);
+        DBG1(DBG_KNL, "kernel-wintun: experimental native IPv6 ESP ready");
+    }
     return &this->public;
 }

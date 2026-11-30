@@ -62,10 +62,6 @@ struct private_kernel_wintun_ipsec_t {
 	 */
 	bool allow_peer_ts;
 
-	/**
-	 * Whether UDP encapsulation is required
-	 */
-	bool require_encap;
 };
 
 typedef struct exclude_route_t exclude_route_t;
@@ -254,7 +250,8 @@ METHOD(kernel_ipsec_t, get_features, kernel_feature_t,
 	private_kernel_wintun_ipsec_t *this)
 {
 	return KERNEL_ESP_V3_TFC | KERNEL_SA_USE_TIME |
-			(this->require_encap ? KERNEL_REQUIRE_UDP_ENCAPSULATION : 0);
+			(!lib->get(lib, "kernel-wintun-esp-handler") ?
+             KERNEL_REQUIRE_UDP_ENCAPSULATION : 0);
 }
 
 METHOD(kernel_ipsec_t, get_spi, status_t,
@@ -275,7 +272,9 @@ METHOD(kernel_ipsec_t, add_sa, status_t,
 	private_kernel_wintun_ipsec_t *this, kernel_ipsec_sa_id_t *id,
 	kernel_ipsec_add_sa_t *data)
 {
-	if (this->require_encap && !data->encap)
+	if (!data->encap && (!lib->get(lib, "kernel-wintun-esp-handler") ||
+        id->src->get_family(id->src) != AF_INET6 ||
+        id->dst->get_family(id->dst) != AF_INET6))
 	{
 		DBG1(DBG_ESP, "failed to add SAD entry: only UDP encapsulation is "
 			 "supported");
@@ -745,7 +744,6 @@ kernel_wintun_ipsec_t *kernel_wintun_ipsec_create()
 		.excludes = linked_list_create(),
 		.allow_peer_ts = lib->settings->get_bool(lib->settings,
 					"%s.plugins.kernel-wintun.allow_peer_ts", FALSE, lib->ns),
-		.require_encap = !lib->get(lib, "kernel-wintun-esp-handler"),
 	);
 
 	ipsec->events->register_listener(ipsec->events, &this->ipsec_listener);
