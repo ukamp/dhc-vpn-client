@@ -67,8 +67,7 @@ jobs:
           path: third_party
           key: third_party-v2-${{ runner.os }}-${{ hashFiles('scripts/fetch-deps.sh') }}
 
-      - name: Fetch external dependencies
-        if: steps.cache-deps.outputs.cache-hit != 'true'
+      - name: Fetch and validate external dependencies
         run: |
           type -a curl
           /mingw64/bin/curl.exe --version || true
