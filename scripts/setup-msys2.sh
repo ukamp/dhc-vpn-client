@@ -25,7 +25,10 @@ pacman -S --needed --noconfirm \
     bison \
     flex \
     gperf \
-    gettext-devel
+    gettext-devel \
+    curl \
+    unzip \
+    bsdtar
 
 cat <<'EOF'
 

@@ -51,6 +51,7 @@ jobs:
             gperf
             gettext-devel
             unzip
+            bsdtar
             curl
 
       - name: Pin OpenSSL 3.6.5

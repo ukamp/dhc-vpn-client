@@ -63,6 +63,7 @@ jobs:
             gperf
             gettext-devel
             unzip
+            bsdtar
             curl
 
       - name: Restore dependency cache
