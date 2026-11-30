@@ -27,6 +27,7 @@
 #include "kernel_wintun_session.h"
 
 #include "kernel_wintun_router.h"
+#include "kernel_wintun_capture.h"
 
 #include <daemon.h>
 #include <ipsec.h>
@@ -115,7 +116,10 @@ CALLBACK(send_esp, void,
     }
     else
     {
-        /* No raw-ESP handler on Windows yet — UDP encapsulation only. */
+        if (!kernel_wintun_send_native((packet_t*)packet))
+        {
+            DBG1(DBG_NET, "kernel-wintun: native ESP packet not sent");
+        }
         packet->destroy(packet);
     }
 }

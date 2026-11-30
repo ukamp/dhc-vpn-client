@@ -15,6 +15,8 @@
 #ifndef KERNEL_WINTUN_CAPTURE_H_
 #define KERNEL_WINTUN_CAPTURE_H_
 
+#include <networking/packet.h>
+
 typedef struct kernel_wintun_capture_t kernel_wintun_capture_t;
 
 /**
@@ -35,5 +37,8 @@ extern kernel_wintun_capture_t *wintun_capture;
  * failure (DLL missing, driver install denied, filter rejected).
  */
 kernel_wintun_capture_t *kernel_wintun_capture_create(void);
+
+/** Send native IPv6 ESP without taking ownership of packet. */
+bool kernel_wintun_send_native(packet_t *packet);
 
 #endif /* KERNEL_WINTUN_CAPTURE_H_ */
