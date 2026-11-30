@@ -63,21 +63,42 @@ jobs:
             gperf
             gettext-devel
             unzip
+            curl
 
-      - name: Cache third_party
-        uses: actions/cache@v4
+      - name: Restore dependency cache
+        id: cache-deps
+        uses: actions/cache/restore@v4
         with:
           path: third_party
-          key: third_party-${{ runner.os }}-${{ hashFiles('scripts/fetch-deps.sh') }}
+          key: third_party-v2-${{ runner.os }}-${{ hashFiles('scripts/fetch-deps.sh') }}
 
       - name: Fetch external dependencies
-        run: ./scripts/fetch-deps.sh
+        run: PATH="/usr/bin:$PATH" bash ./scripts/fetch-deps.sh
+
+      - name: Save pristine dependencies
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: third_party
+          key: ${{ steps.cache-deps.outputs.cache-primary-key }}
+
+      - name: Pin OpenSSL 3.6.5 for strongSwan
+        run: |
+          pacman -U --noconfirm https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-openssl-3.6.5-1-any.pkg.tar.zst
+          openssl version
 
       - name: Build charon-svc
         run: ./scripts/build-charon.sh
 
+      - name: Restore OpenSSL and prepare GUI build
+        run: pacman -S --noconfirm mingw-w64-x86_64-openssl mingw-w64-x86_64-make
+
       - name: CMake configure
-        run: cmake -S . -B build -G "MinGW Makefiles"
+        run: |
+          cmake -S . -B build -G "MinGW Makefiles" \
+            -DCMAKE_MAKE_PROGRAM="$(cygpath -m /mingw64/bin/mingw32-make.exe)" \
+            -DCMAKE_C_COMPILER="$(cygpath -m /mingw64/bin/gcc.exe)" \
+            -DCMAKE_CXX_COMPILER="$(cygpath -m /mingw64/bin/g++.exe)"
 
       - name: CMake build
         run: cmake --build build --parallel
@@ -85,9 +106,13 @@ jobs:
       - name: Resolve release version
         id: ver
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          $tag = '${{ github.event.inputs.tag }}'
-          if (-not $tag) { $tag = '${{ github.ref_name }}' }
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag: $tag"
+          }
           $version = $tag -replace '^v',''
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag"         | Out-File -FilePath $env:GITHUB_OUTPUT -Append
