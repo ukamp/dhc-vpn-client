@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "requires": ["native-ipv6-esp"],
+  "plugins": {
+    "kernel-wfp": {
+      "load": false
+    },
+    "kernel-wintun": {
+      "load": true,
+      "native_esp": true
+    }
+  }
+}

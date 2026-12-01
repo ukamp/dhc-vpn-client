@@ -28,3 +28,12 @@ option(SWAN_BUILD_SPIKE          "Build wintun standalone spike"     ON)
 option(SWAN_BUILD_WINDIVERT_SPIKE "Build windivert standalone spike" ON)
 
 add_subdirectory(src)
+
+option(SWAN_BUILD_BACKEND_CONFIG "Build the standalone Qt Core backend configuration manager" OFF)
+option(SWAN_BUILD_BACKEND_CONFIG_TESTS "Build isolated backend configuration tests" OFF)
+if(SWAN_BUILD_BACKEND_CONFIG)
+    if(SWAN_BUILD_BACKEND_CONFIG_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory(src/backend-config)
+endif()

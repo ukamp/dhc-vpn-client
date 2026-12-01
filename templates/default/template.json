@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "default",
+  "displayName": "Default",
+  "connectionDefaults": {
+    "ikeVersion": 2,
+    "authentication": "certificate",
+    "ikeProposal": "aes256-sha256-modp2048",
+    "espProposal": "aes256-sha256"
+  }
+}
