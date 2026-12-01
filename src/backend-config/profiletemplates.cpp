@@ -91,6 +91,18 @@ BackendSettings BackendSettings::fromFile(const QString &path)
     return settings;
 }
 
+BackendSettings BackendSettings::projectDefaults()
+{
+    BackendSettings settings;
+    // The MSI enables both plugins. The backend defaults native_esp to false
+    // when the setting is absent, so applying this preset need not insert it.
+    settings.plugins_ = {
+        {"kernel-wfp", QJsonObject{{"load", true}}},
+        {"kernel-wintun", QJsonObject{{"load", true}, {"native_esp", false}}}
+    };
+    return settings;
+}
+
 ConnectionDraft ProfileTemplateManager::createProfile(const QString &catalog, const QString &id)
 {
     require(QRegularExpression(QStringLiteral(R"(\A[a-z0-9]+(?:-[a-z0-9]+)*\z)")).match(id).hasMatch(),

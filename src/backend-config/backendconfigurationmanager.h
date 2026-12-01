@@ -12,7 +12,7 @@ struct BackendEnvironment {
     std::function<QString()> installationIdentity;
     std::function<ServiceState()> serviceState;
     std::function<bool(const QString &)> supports;
-    // Internal seam for isolated crash and failure tests.
+    // Internal seam for isolated write-failure tests.
     std::function<void(const QString &)> checkpoint;
 };
 
@@ -21,11 +21,9 @@ public:
     explicit BackendConfigurationManager(BackendEnvironment environment);
     QJsonObject status() const;
     QJsonObject plan(const BackendSettings &settings) const;
-    void activate(const BackendSettings &settings, bool confirmed);
-    void restore(bool confirmed);
+    QJsonObject apply(const BackendSettings &settings, bool confirmed);
 private:
     BackendEnvironment environment_;
-    void change(const BackendSettings *settings, bool confirmed);
 };
 
 }

@@ -127,8 +127,8 @@ int main(int argc, char **argv)
     QCommandLineParser parser;
     parser.setApplicationDescription("Manage global dhc-vpn backend configuration. The service must be stopped explicitly before writes.");
     parser.addHelpOption();
-    parser.addPositionalArgument("action", "status, plan, activate, or restore");
-    parser.addPositionalArgument("backend", "Backend preset for plan or activate (fritzbox-6490)", "[backend]");
+    parser.addPositionalArgument("action", "status, plan, or apply");
+    parser.addPositionalArgument("backend", "Backend preset for plan or apply (default or fritzbox-6490)", "[backend]");
     const QCommandLineOption confirmation("confirm", "Explicitly confirm global backend changes.");
     parser.addOption(confirmation);
     parser.process(app);
@@ -148,18 +148,14 @@ int main(int argc, char **argv)
             }, {}});
         QJsonObject result;
         if (args.first() == u"status" && args.size() == 1) result = manager.status();
-        else if (args.first() == u"restore" && args.size() == 1) {
-            manager.restore(parser.isSet(confirmation));
-            result = manager.status();
-        } else {
-            require(args.size() == 2 && (args.first() == u"plan" || args.first() == u"activate") &&
-                    args.last() == u"fritzbox-6490", QStringLiteral("Invalid operation or backend preset"));
-            const auto settings = dhc::BackendSettings::fromFile(":/templates/fritzbox-6490/backend/settings.json");
+        else {
+            require(args.size() == 2 && (args.first() == u"plan" || args.first() == u"apply") &&
+                    (args.last() == u"fritzbox-6490" || args.last() == u"default"),
+                    QStringLiteral("Invalid operation or backend preset"));
+            const auto settings = args.last() == u"default" ? dhc::BackendSettings::projectDefaults() :
+                dhc::BackendSettings::fromFile(":/templates/fritzbox-6490/backend/settings.json");
             if (args.first() == u"plan") result = manager.plan(settings);
-            else {
-                manager.activate(settings, parser.isSet(confirmation));
-                result = manager.status();
-            }
+            else result = manager.apply(settings, parser.isSet(confirmation));
         }
         QTextStream(stdout) << QString::fromUtf8(QJsonDocument(result).toJson());
         return 0;
