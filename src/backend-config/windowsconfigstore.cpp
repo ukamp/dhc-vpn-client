@@ -6,20 +6,16 @@
 #include "profiletemplates.h"
 #include <QDir>
 #include <QFileInfo>
-#include <array>
+#include <io.h>
 #include <mutex>
 #include <QScopeGuard>
-#include <cstring>
+
 
 namespace dhc::windows {
 namespace {
 using detail::require;
 using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 using Local = std::unique_ptr<void, decltype(&LocalFree)>;
-
-constexpr SECURITY_INFORMATION securityFlags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
-    DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION |
-    ATTRIBUTE_SECURITY_INFORMATION | SCOPE_SECURITY_INFORMATION;
 
 const wchar_t *native(const QString &path) { return reinterpret_cast<const wchar_t *>(path.utf16()); }
 
@@ -51,69 +47,7 @@ Local descriptorFromString(const wchar_t *sddl)
     return Local(result, LocalFree);
 }
 
-QByteArray securityOf(HANDLE handle, SECURITY_INFORMATION flags = securityFlags)
-{
-    DWORD size = 0;
-    GetKernelObjectSecurity(handle, flags, nullptr, 0, &size);
-    check(size > 0, "Cannot size security descriptor");
-    QByteArray result(size, Qt::Uninitialized);
-    check(GetKernelObjectSecurity(handle, flags, result.data(), size, &size), "Cannot read security descriptor");
-    result.resize(size);
-    return result;
 }
-
-Snapshot readHandle(HANDLE handle)
-{
-    BY_HANDLE_FILE_INFORMATION info{};
-    check(GetFileInformationByHandle(handle, &info), "Cannot identify configuration file");
-    require(!(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-             FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_COMPRESSED)) && info.nNumberOfLinks == 1 &&
-            !info.nFileSizeHigh && info.nFileSizeLow <= 1024 * 1024,
-            QStringLiteral("Unsupported file attributes or configuration size"));
-    QByteArray bytes(info.nFileSizeLow, Qt::Uninitialized);
-    DWORD count = 0;
-    check(ReadFile(handle, bytes.data(), info.nFileSizeLow, &count, nullptr) && count == info.nFileSizeLow,
-          "Cannot read configuration bytes");
-    return {bytes, securityOf(handle), QStringLiteral("%1:%2:%3").arg(info.dwVolumeSerialNumber)
-            .arg(info.nFileIndexHigh).arg(info.nFileIndexLow)};
-}
-
-}
-
-namespace { std::recursive_mutex processPrivileges; }
-
-struct SecurityPrivileges::State {
-    std::lock_guard<std::recursive_mutex> lock{processPrivileges};
-    Handle token{nullptr, CloseHandle};
-    std::array<TOKEN_PRIVILEGES, 2> previous{};
-    size_t adjusted = 0;
-    ~State() {
-        while (adjusted)
-            AdjustTokenPrivileges(token.get(), FALSE, &previous[--adjusted], 0, nullptr, nullptr);
-    }
-};
-
-SecurityPrivileges::SecurityPrivileges() : state_(std::make_unique<State>())
-{
-    HANDLE token = nullptr;
-    check(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token),
-          "Cannot access process token");
-    state_->token.reset(token);
-    for (const auto *name : {L"SeRestorePrivilege", L"SeSecurityPrivilege"}) {
-        TOKEN_PRIVILEGES desired{};
-        desired.PrivilegeCount = 1;
-        check(LookupPrivilegeValueW(nullptr, name, &desired.Privileges[0].Luid), "Cannot identify privilege");
-        desired.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        DWORD size = 0;
-        SetLastError(ERROR_SUCCESS);
-        const BOOL ok = AdjustTokenPrivileges(token, FALSE, &desired, sizeof(TOKEN_PRIVILEGES),
-                                              &state_->previous[state_->adjusted], &size);
-        const DWORD error = GetLastError();
-        check(ok && error == ERROR_SUCCESS, "Required privilege unavailable", error);
-        ++state_->adjusted;
-    }
-}
-SecurityPrivileges::~SecurityPrivileges() = default;
 
 void validatePath(const QString &path)
 {
@@ -149,8 +83,11 @@ void verifyPrivateDirectory(const QString &path)
     validatePath(path);
     const auto directory = openFile(path, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     OPEN_EXISTING, nullptr, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    const auto sd = securityOf(directory.get(), OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
-    auto *descriptor = const_cast<char *>(sd.constData());
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const auto result = GetSecurityInfo(directory.get(), SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, nullptr, &descriptor);
+    Local security(descriptor, LocalFree);
+    check(result == ERROR_SUCCESS, "Cannot read state directory security", result);
     PSID owner = nullptr;
     PACL dacl = nullptr;
     BOOL present = FALSE, defaulted = FALSE;
@@ -185,66 +122,23 @@ void ensurePrivateDirectory(const QString &path)
     verifyPrivateDirectory(path);
 }
 
-Snapshot snapshot(const QString &path)
+QString fileIdentity(QFile &file)
 {
-    validatePath(path);
-    const auto full = QDir::toNativeSeparators(path);
-    WIN32_FIND_STREAM_DATA stream{};
-    const auto streams = FindFirstStreamW(native(full), FindStreamInfoStandard, &stream, 0);
-    check(streams != INVALID_HANDLE_VALUE, "Cannot enumerate configuration streams");
-    const bool single = QString::fromWCharArray(stream.cStreamName) == u"::$DATA" &&
-        !FindNextStreamW(streams, &stream) && GetLastError() == ERROR_HANDLE_EOF;
-    FindClose(streams);
-    require(single, QStringLiteral("Configuration has unsupported alternate data streams"));
-    const auto handle = openFile(path, GENERIC_READ | ACCESS_SYSTEM_SECURITY,
-                                FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING);
-    return readHandle(handle.get());
+    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
+    BY_HANDLE_FILE_INFORMATION info{};
+    check(handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &info),
+          "Cannot identify configuration file");
+    require(!(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+            info.nNumberOfLinks == 1, QStringLiteral("Unsupported file attributes or hard links"));
+    return QStringLiteral("%1:%2:%3").arg(info.dwVolumeSerialNumber)
+        .arg(info.nFileIndexHigh).arg(info.nFileIndexLow);
 }
 
-Snapshot stage(const QString &path, const QByteArray &bytes, const QByteArray &security)
+void flushFile(QFile &file)
 {
-    validatePath(path);
-    auto *descriptor = const_cast<char *>(security.constData());
-    check(IsValidSecurityDescriptor(descriptor), "Invalid archived security descriptor");
-    SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
-    bool created = false;
-    const auto cleanup = qScopeGuard([&] {
-        if (created) {
-            const auto full = QDir::toNativeSeparators(path);
-            DeleteFileW(native(full));
-        }
-    });
-    {
-        const auto handle = openFile(path, GENERIC_WRITE,
-                                    0, CREATE_NEW, &attributes);
-        created = true;
-        DWORD written = 0;
-        check(WriteFile(handle.get(), bytes.constData(), DWORD(bytes.size()), &written, nullptr) &&
-              written == DWORD(bytes.size()) && FlushFileBuffers(handle.get()), "Cannot stage configuration");
-
-    }
-    const auto result = snapshot(path);
-    require(result.bytes == bytes && result.security == security, QStringLiteral("Staged security or byte verification failed"));
-    created = false;
-    return result;
-}
-
-void moveWithoutReplacement(const QString &from, const QString &to, const Snapshot &expected)
-{
-    validatePath(from);
-    validatePath(to);
-    const auto file = openFile(from, GENERIC_READ | ACCESS_SYSTEM_SECURITY | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING);
-    const auto actual = readHandle(file.get());
-    require(actual.bytes == expected.bytes && actual.security == expected.security &&
-            actual.identity == expected.identity, QStringLiteral("Source changed before rename"));
-    const auto destination = QDir::toNativeSeparators(to);
-    const auto bytes = destination.size() * sizeof(wchar_t);
-    QByteArray buffer(offsetof(FILE_RENAME_INFO, FileName) + bytes + sizeof(wchar_t), 0);
-    auto *rename = reinterpret_cast<FILE_RENAME_INFO *>(buffer.data());
-    rename->FileNameLength = DWORD(bytes);
-    std::memcpy(rename->FileName, native(destination), bytes);
-    check(SetFileInformationByHandle(file.get(), FileRenameInfo, rename, DWORD(buffer.size())),
-          QStringLiteral("Cannot rename without replacing %1").arg(to));
+    require(file.flush(), QStringLiteral("Cannot flush Qt file buffers"));
+    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
+    check(handle != INVALID_HANDLE_VALUE && FlushFileBuffers(handle), "Cannot flush Windows file buffers");
 }
 
 }

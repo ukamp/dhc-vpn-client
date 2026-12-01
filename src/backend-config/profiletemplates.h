@@ -26,6 +26,7 @@ void checkFields(const QJsonObject &object, const QStringList &required,
 class BackendSettings {
 public:
     static BackendSettings fromFile(const QString &path);
+    static BackendSettings projectDefaults();
     const QJsonObject &plugins() const { return plugins_; }
     const QStringList &requiredCapabilities() const { return requiredCapabilities_; }
 

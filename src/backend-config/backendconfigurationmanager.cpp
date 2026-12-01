@@ -3,94 +3,47 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QLockFile>
 #include <QRegularExpression>
-#include <QSaveFile>
-#include <QScopeGuard>
 #include <QStringDecoder>
 #include <QUuid>
 
 namespace dhc {
 namespace {
 using detail::require;
-using windows::Snapshot;
+constexpr qint64 maxConfigSize = 1024 * 1024;
 
-QString journalPath(const BackendEnvironment &env) { return QDir(env.stateDirectory).filePath("journal.json"); }
-
-QString livePath(const BackendEnvironment &env, const QString &plugin)
+QString pluginPath(const BackendEnvironment &env, const QString &plugin)
 {
     require(plugin == u"kernel-wfp" || plugin == u"kernel-wintun", QStringLiteral("Unexpected plugin"));
     return QDir(env.pluginDirectory).filePath(plugin + ".conf");
 }
 
-QString transactionPath(const BackendEnvironment &env, const QString &id, const QString &plugin, const QString &suffix)
+struct FileState {
+    QByteArray bytes;
+    QString identity;
+};
+
+FileState readOpenFile(QFile &file)
 {
-    require(QRegularExpression(QStringLiteral(R"(\A[0-9a-f]{32}\z)")).match(id).hasMatch(),
-            QStringLiteral("Invalid journal transaction ID"));
-    livePath(env, plugin);
-    return QDir(suffix == u".prepared" ? env.pluginDirectory : env.stateDirectory)
-        .filePath(".dhc-" + id + "-" + plugin + suffix);
+    require(file.size() <= maxConfigSize && file.seek(0), QStringLiteral("Cannot read configuration"));
+    const auto bytes = file.read(maxConfigSize + 1);
+    require(file.error() == QFile::NoError && bytes.size() == file.size() &&
+            bytes.size() <= maxConfigSize, QStringLiteral("Configuration read failed or changed"));
+    return {bytes, windows::fileIdentity(file)};
 }
 
-QString hash(const QByteArray &bytes) { return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()); }
-
-QJsonObject saveSnapshot(const Snapshot &snapshot)
+FileState readFile(const QString &path)
 {
-    return {{"data", QString::fromLatin1(snapshot.bytes.toBase64())},
-            {"security", QString::fromLatin1(snapshot.security.toBase64())},
-            {"sha256", hash(snapshot.bytes)}, {"securitySha256", hash(snapshot.security)},
-            {"fileId", snapshot.identity}};
-}
-
-Snapshot loadSnapshot(const QJsonValue &value)
-{
-    const auto data = value.toObject();
-    Snapshot snapshot{QByteArray::fromBase64(data["data"].toString().toLatin1()),
-                      QByteArray::fromBase64(data["security"].toString().toLatin1()),
-                      data["fileId"].toString()};
-    require(!snapshot.identity.isEmpty() && !snapshot.security.isEmpty() &&
-            hash(snapshot.bytes) == data["sha256"].toString() &&
-            hash(snapshot.security) == data["securitySha256"].toString(),
-            QStringLiteral("Invalid or corrupt snapshot"));
-    return snapshot;
-}
-
-bool same(const Snapshot &a, const Snapshot &b)
-{
-    return a.identity == b.identity && a.bytes == b.bytes && a.security == b.security;
-}
-
-QJsonObject loadJournal(const BackendEnvironment &env)
-{
-    windows::validatePath(env.stateDirectory);
-    if (!QFileInfo::exists(env.stateDirectory)) return {};
-    windows::verifyPrivateDirectory(env.stateDirectory);
-    const auto path = journalPath(env);
     windows::validatePath(path);
-    if (!QFileInfo::exists(path)) return {};
-    const auto journal = detail::readJson(path);
-    detail::checkFields(journal, {"schema","installation","state","baseline","known"}, {"pending"});
-    require(journal["schema"].toDouble() == 1 && !journal["installation"].toString().isEmpty() &&
-            (journal["state"].toString() == u"Active" || journal["state"].toString() == u"Restored") &&
-            journal["known"].isObject() && journal["baseline"].isObject(),
-            QStringLiteral("Unsupported journal schema"));
-    return journal;
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly | QIODevice::ExistingOnly),
+            QStringLiteral("Cannot open %1: %2").arg(path, file.errorString()));
+    return readOpenFile(file);
 }
 
-void saveJournal(const BackendEnvironment &env, const QJsonObject &journal)
-{
-    QSaveFile file(journalPath(env));
-    file.setDirectWriteFallback(false);
-    const auto bytes = QJsonDocument(journal).toJson(QJsonDocument::Compact);
-    require(bytes.size() <= 1024 * 1024, QStringLiteral("Journal exceeds size limit"));
-    require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit(),
-            QStringLiteral("Cannot commit protected journal"));
-}
-
-QByteArray edit(const QByteArray &original, const QString &plugin, const QJsonObject &settings)
+QByteArray edit(const QByteArray &original, const QString &plugin, const QJsonObject &settings, QJsonObject &observed)
 {
     QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom);
     const QString text = decoder(original);
@@ -125,6 +78,7 @@ QByteArray edit(const QByteArray &original, const QString &plugin, const QJsonOb
                 for (auto it = settings.begin(); it != settings.end(); ++it) {
                     if (seen.contains(it.key())) continue;
                     require(it.key() == u"native_esp", QStringLiteral("Required plugin setting missing"));
+                    if (!it.value().toBool()) continue;
                     output.append(indentation + it.key() + " = " + (it.value().toBool() ? "yes" : "no") +
                                   (line.endsWith(u'\r') ? "\r" : ""));
                 }
@@ -132,94 +86,98 @@ QByteArray edit(const QByteArray &original, const QString &plugin, const QJsonOb
         } else {
             require(depth > 0 && value.hasMatch(), QStringLiteral("Unsupported plugin syntax"));
             const auto key = value.captured(2);
-            if (depth == 1 && settings.contains(key)) {
+            if (depth == 1 && (key == u"load" || (plugin == u"kernel-wintun" && key == u"native_esp"))) {
                 require(!seen.contains(key), QStringLiteral("Duplicate plugin key: %1").arg(key));
                 seen.append(key);
                 indentation = value.captured(1);
                 const auto old = scalar.match(value.captured(4));
                 require(old.hasMatch() && (key != u"native_esp" || old.captured(1) == u"yes" || old.captured(1) == u"no"),
                         QStringLiteral("Invalid plugin value: %1").arg(key));
-                output.append(indentation + key + value.captured(3) +
-                              (settings[key].toBool() ? "yes" : "no") + old.captured(2) + value.captured(5));
-                continue;
+                const auto literal = old.captured(1);
+                const QJsonValue current = literal == u"yes" || literal == u"no"
+                    ? QJsonValue(literal == u"yes") : QJsonValue(literal);
+                observed[key] = current;
+                if (settings.contains(key) && current != settings[key]) {
+                    output.append(indentation + key + value.captured(3) +
+                                  (settings[key].toBool() ? "yes" : "no") + old.captured(2) + value.captured(5));
+                    continue;
+                }
             }
         }
         output.append(line);
     }
     require(opened && depth == 0, QStringLiteral("Missing or incomplete plugin section"));
+    require(observed.contains("load"), QStringLiteral("Required plugin setting missing: load"));
+    if (plugin == u"kernel-wintun" && !observed.contains("native_esp")) {
+        observed["native_esp"] = false;
+        observed["nativeEspImplicit"] = true;
+    }
     return (bom + output.join(u'\n')).toUtf8();
 }
 
-QString transactionId() { return QUuid::createUuid().toString(QUuid::Id128); }
-
-void verifyKnown(const BackendEnvironment &env, const QJsonObject &known)
-{
-    for (auto it = known.begin(); it != known.end(); ++it)
-        require(same(windows::snapshot(livePath(env, it.key())), loadSnapshot(it.value())),
-                QStringLiteral("Configuration drift: %1").arg(it.key()));
-}
-
-void allowWrite(const BackendEnvironment &env, const QString &identity)
-{
-    require(env.installationIdentity() == identity, QStringLiteral("Installation changed"));
-    require(env.serviceState() == ServiceState::Stopped,
-            QStringLiteral("Stop the VPN service explicitly before changing backend files"));
-}
-
-struct TransactionFile {
-    QString live, prepared, displaced;
-    Snapshot before, after;
+struct Change {
+    QString plugin;
+    FileState before;
+    QByteArray after;
+    QJsonObject from, to;
 };
 
-QList<TransactionFile> transactionFiles(const BackendEnvironment &env, const QJsonObject &pending)
+QList<Change> prepare(const BackendEnvironment &env, const BackendSettings &settings)
 {
-    const auto id = pending["id"].toString();
-    const auto files = pending["files"].toObject();
-    require(!files.isEmpty(), QStringLiteral("Invalid pending transaction"));
-    QList<TransactionFile> result;
-    for (auto it = files.begin(); it != files.end(); ++it) {
-        const auto row = it.value().toObject();
-        result.append({livePath(env, it.key()), transactionPath(env, id, it.key(), ".prepared"),
-                       transactionPath(env, id, it.key(), ".displaced"), loadSnapshot(row["before"]),
-                       loadSnapshot(row["after"])});
+    for (const auto &capability : settings.requiredCapabilities())
+        require(env.supports(capability), QStringLiteral("Missing backend capability: %1").arg(capability));
+    QList<Change> changes;
+    for (auto it = settings.plugins().begin(); it != settings.plugins().end(); ++it) {
+        const auto before = readFile(pluginPath(env, it.key()));
+        QJsonObject observed, desired;
+        const auto after = edit(before.bytes, it.key(), it.value().toObject(), observed);
+        edit(after, it.key(), {}, desired);
+        if (after != before.bytes) changes.append({it.key(), before, after, observed, desired});
     }
-    return result;
+    return changes;
 }
 
-bool isAt(const QString &path, const Snapshot &expected)
+void ensureStopped(const BackendEnvironment &env, const QString &identity)
 {
-    return QFileInfo::exists(path) && same(windows::snapshot(path), expected);
+    require(env.serviceState() == ServiceState::Stopped,
+            QStringLiteral("Stop the VPN service explicitly before changing backend files"));
+    require(!identity.isEmpty() && env.installationIdentity() == identity, QStringLiteral("Installation changed"));
 }
 
-void recover(const BackendEnvironment &env, QJsonObject journal)
+void saveBackup(const QString &path, const QByteArray &bytes)
 {
-    const auto files = transactionFiles(env, journal["pending"].toObject());
-    const auto identity = journal["installation"].toString();
-    allowWrite(env, identity);
-    // Inspect every object before changing any of them. A missing target is
-    // acceptable only with a verified displaced original and staged replacement.
-    for (const auto &file : files) {
-        const bool original = isAt(file.live, file.before);
-        const bool published = isAt(file.live, file.after);
-        const bool staged = isAt(file.prepared, file.after);
-        const bool displaced = isAt(file.displaced, file.before);
-        const bool untouched = original && staged && !QFileInfo::exists(file.displaced);
-        const bool gap = !QFileInfo::exists(file.live) && displaced && staged;
-        const bool applied = published && displaced && !QFileInfo::exists(file.prepared);
-        require(untouched || gap || applied, QStringLiteral("Recovery found foreign or missing file state"));
-    }
-    for (auto it = files.crbegin(); it != files.crend(); ++it) {
-        allowWrite(env, identity);
-        if (isAt(it->live, it->after))
-            windows::moveWithoutReplacement(it->live, it->prepared, it->after);
-        if (!QFileInfo::exists(it->live))
-            windows::moveWithoutReplacement(it->displaced, it->live, it->before);
-        require(isAt(it->live, it->before), QStringLiteral("Recovery verification failed"));
-    }
-    journal.remove("pending");
-    saveJournal(env, journal);
-    for (const auto &file : files)
-        if (isAt(file.prepared, file.after)) QFile::remove(file.prepared);
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly | QIODevice::NewOnly) && file.write(bytes) == bytes.size(),
+            QStringLiteral("Cannot save backup: %1").arg(path));
+    windows::flushFile(file);
+    file.close();
+    require(readFile(path).bytes == bytes, QStringLiteral("Cannot verify backup: %1").arg(path));
+}
+
+void writeExisting(const QString &path, const Change &change)
+{
+    windows::validatePath(path);
+    QFile file(path);
+    require(file.open(QIODevice::ReadWrite | QIODevice::ExistingOnly),
+            QStringLiteral("Cannot open %1 for writing: %2").arg(path, file.errorString()));
+    const auto current = readOpenFile(file);
+    require(current.identity == change.before.identity && current.bytes == change.before.bytes,
+            QStringLiteral("File changed after planning: %1").arg(path));
+    require(file.seek(0) && file.write(change.after) == change.after.size() && file.resize(change.after.size()),
+            QStringLiteral("Write or resize failed: %1").arg(path));
+    windows::flushFile(file);
+    file.close();
+    const auto result = readFile(path);
+    require(result.bytes == change.after && result.identity == change.before.identity,
+            QStringLiteral("File verification failed: %1").arg(path));
+}
+
+QJsonArray describe(const QList<Change> &changes)
+{
+    QJsonArray rows;
+    for (const auto &change : changes)
+        rows.append(QJsonObject{{"plugin", change.plugin}, {"from", change.from}, {"to", change.to}});
+    return rows;
 }
 
 }
@@ -230,139 +188,61 @@ BackendConfigurationManager::BackendConfigurationManager(BackendEnvironment envi
 QJsonObject BackendConfigurationManager::status() const
 {
     const auto &env = environment_;
-    const auto journal = loadJournal(env);
-    const auto service = env.serviceState();
-    const bool pending = journal.contains("pending");
-    bool drift = false;
-    if (!journal.isEmpty() && !pending) {
-        windows::SecurityPrivileges privileges;
-        try { verifyKnown(env, journal["known"].toObject()); }
-        catch (const std::exception &) { drift = true; }
+    QJsonObject plugins;
+    for (const auto *name : {"kernel-wfp", "kernel-wintun"}) {
+        QJsonObject observed;
+        edit(readFile(pluginPath(env, name)).bytes, name, {}, observed);
+        plugins[name] = observed;
     }
-    return {{"disk", pending ? QStringLiteral("RecoveryRequired") :
-                              journal["state"].toString(QStringLiteral("Unmanaged"))},
-            {"runtime", service == ServiceState::Stopped ? QStringLiteral("Stopped") :
-                                                           QStringLiteral("NotVerified")},
+    const auto service = env.serviceState();
+    return {{"plugins", plugins},
             {"service", QStringList{"Stopped","Idle","Active","Unknown"}.at(int(service))},
-            {"drift", drift}, {"installationChanged", !journal.isEmpty() &&
-                         journal["installation"].toString() != env.installationIdentity()}};
+            {"runtime", service == ServiceState::Stopped ? QStringLiteral("Stopped") :
+                                                           QStringLiteral("NotVerified")}};
 }
 
 QJsonObject BackendConfigurationManager::plan(const BackendSettings &settings) const
 {
-    const auto &env = environment_;
-    const auto journal = loadJournal(env);
-    require(!journal.contains("pending"), QStringLiteral("Recover the interrupted transaction first"));
-    require(journal.isEmpty() || journal["installation"].toString() == env.installationIdentity(),
-            QStringLiteral("Installation changed since backup"));
-    for (const auto &capability : settings.requiredCapabilities())
-        require(env.supports(capability), QStringLiteral("Missing backend capability: %1").arg(capability));
-    windows::SecurityPrivileges privileges;
-    verifyKnown(env, journal["known"].toObject());
-    QJsonArray changes;
-    for (auto it = settings.plugins().begin(); it != settings.plugins().end(); ++it) {
-        const auto live = windows::snapshot(livePath(env, it.key()));
-        if (edit(live.bytes, it.key(), it.value().toObject()) != live.bytes)
-            changes.append(it.key());
-    }
-    return {{"changes", changes}, {"requiresStoppedService", true}};
+    return {{"changes", describe(prepare(environment_, settings))}, {"requiresStoppedService", true}};
 }
 
-void BackendConfigurationManager::activate(const BackendSettings &settings, bool confirmed)
-{
-    change(&settings, confirmed);
-}
-
-void BackendConfigurationManager::restore(bool confirmed)
-{
-    change(nullptr, confirmed);
-}
-
-void BackendConfigurationManager::change(const BackendSettings *settings, bool confirmed)
+QJsonObject BackendConfigurationManager::apply(const BackendSettings &settings, bool confirmed)
 {
     require(confirmed, QStringLiteral("Explicit confirmation required"));
     const auto &env = environment_;
     const auto identity = env.installationIdentity();
-    require(!identity.isEmpty(), QStringLiteral("Unknown installation identity"));
-    allowWrite(env, identity);
-    windows::SecurityPrivileges privileges;
+    ensureStopped(env, identity);
     windows::ensurePrivateDirectory(env.stateDirectory);
-    const auto lockPath = QDir(env.stateDirectory).filePath("transaction.lock");
+    const auto lockPath = QDir(env.stateDirectory).filePath("configuration.lock");
     windows::validatePath(lockPath);
     QLockFile lock(lockPath);
     lock.setStaleLockTime(0);
-    require(lock.tryLock(), QStringLiteral("Configuration transaction lock is unavailable"));
-    auto journal = loadJournal(env);
-    require(journal.isEmpty() || journal["installation"].toString() == identity,
-            QStringLiteral("Installation changed since backup"));
-    if (journal.contains("pending")) {
-        require(!settings, QStringLiteral("Use restore to recover the interrupted transaction"));
-        recover(env, journal);
-        return;
-    }
-    if (!settings && (journal.isEmpty() || journal["state"].toString() == u"Restored")) return;
-    if (settings) plan(*settings);
-    auto known = journal.value("known").toObject();
-    auto baseline = journal.value("baseline").toObject();
-    verifyKnown(env, known);
-    const auto targets = settings ? settings->plugins() : baseline;
-    const auto id = transactionId();
-    QJsonObject files;
-    bool journalWritten = false;
-    const auto discardUnpublished = qScopeGuard([&] {
-        if (journalWritten) return;
-        for (auto it = files.begin(); it != files.end(); ++it)
-            QFile::remove(transactionPath(env, id, it.key(), ".prepared"));
-    });
-    for (auto it = targets.begin(); it != targets.end(); ++it) {
-        const auto plugin = it.key();
-        const auto before = windows::snapshot(livePath(env, plugin));
-        if (known.contains(plugin))
-            require(same(before, loadSnapshot(known[plugin])), QStringLiteral("Configuration drift"));
-        if (!baseline.contains(plugin)) baseline[plugin] = saveSnapshot(before);
-        known[plugin] = saveSnapshot(before);
-        const auto desired = settings ? edit(before.bytes, plugin, it.value().toObject()) :
-                                        loadSnapshot(it.value()).bytes;
-        if (desired == before.bytes) continue;
-        const auto after = windows::stage(transactionPath(env, id, plugin, ".prepared"), desired, before.security);
-        files[plugin] = QJsonObject{{"before", saveSnapshot(before)}, {"after", saveSnapshot(after)}};
-    }
-    if (files.isEmpty()) return;
-    if (journal.isEmpty())
-        journal = {{"schema", 1}, {"installation", identity}, {"state", "Restored"}};
-    journal["known"] = known;
-    journal["baseline"] = baseline;
-    journal["pending"] = QJsonObject{{"id", id}, {"files", files}};
-    const auto transactions = transactionFiles(env, journal["pending"].toObject());
-    saveJournal(env, journal);
-    journalWritten = true;
-    try {
-        for (auto it = files.begin(); it != files.end(); ++it) {
-            allowWrite(env, identity);
-            const auto row = it.value().toObject();
-            const auto source = livePath(env, it.key());
-            const auto backup = transactionPath(env, id, it.key(), ".displaced");
-            const auto staging = transactionPath(env, id, it.key(), ".prepared");
-            windows::moveWithoutReplacement(source, backup, loadSnapshot(row["before"]));
-            if (env.checkpoint) env.checkpoint("displaced");
-            const auto after = loadSnapshot(row["after"]);
-            windows::moveWithoutReplacement(staging, source, after);
-            if (env.checkpoint) env.checkpoint("published");
-            require(isAt(source, after), QStringLiteral("Published file verification failed"));
-            known[it.key()] = row["after"];
-        }
-        auto committed = journal;
-        committed.remove("pending");
-        committed["known"] = known;
-        committed["state"] = settings ? "Active" : "Restored";
-        verifyKnown(env, known);
-        saveJournal(env, committed);
-    } catch (...) {
-        recover(env, journal);
-        throw;
-    }
-    for (const auto &file : transactions)
-        if (isAt(file.displaced, file.before)) QFile::remove(file.displaced);
-}
+    require(lock.tryLock(), QStringLiteral("Configuration lock is unavailable"));
+    const auto changes = prepare(env, settings);
+    if (changes.isEmpty()) return {{"changes", QJsonArray{}}};
 
+    const auto id = QUuid::createUuid().toString(QUuid::Id128);
+    const auto backup = QDir(env.stateDirectory).filePath(id);
+    windows::ensurePrivateDirectory(backup);
+    QStringList manifest;
+    for (const auto &change : changes) {
+        const auto name = change.plugin + ".conf";
+        saveBackup(QDir(backup).filePath(name), change.before.bytes);
+        const auto hash = QCryptographicHash::hash(change.before.bytes, QCryptographicHash::Sha256).toHex();
+        manifest.append(QString::fromLatin1(hash) + "  " + name);
+    }
+    saveBackup(QDir(backup).filePath("sha256.txt"), (manifest.join(u'\n') + u'\n').toUtf8());
+    for (const auto &change : changes) {
+        try {
+            ensureStopped(env, identity);
+            if (env.checkpoint) env.checkpoint(change.plugin);
+            writeExisting(pluginPath(env, change.plugin), change);
+        } catch (const std::exception &error) {
+            throw std::runtime_error(QStringLiteral("%1: %2. Changes may be incomplete. "
+                "Keep the VPN service stopped and inspect the originals in %3.")
+                .arg(change.plugin, QString::fromUtf8(error.what()), backup).toStdString());
+        }
+    }
+    return {{"changes", describe(changes)}, {"backup", backup}};
+}
 }
