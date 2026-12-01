@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "fritzbox-6490",
+  "displayName": "FRITZ!Box 6490 Cable",
+  "connectionDefaults": {
+    "ikeVersion": 2,
+    "authentication": "psk",
+    "outerAddressFamily": "ipv6",
+    "encap": false,
+    "mobike": false,
+    "ikeProposal": "aes256-sha512-prfsha512-modp2048",
+    "espProposal": "aes256-sha512"
+  },
+  "backendSettings": "backend/settings.json"
+}
