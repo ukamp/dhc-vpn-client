@@ -3,6 +3,7 @@ find_package(Qt6 REQUIRED COMPONENTS Core)
 add_library(dhc-backend-config STATIC
     profiletemplates.cpp
     backendconfigurationmanager.cpp
+    configurationfile.cpp
     windowsconfigstore.cpp
 )
 target_link_libraries(dhc-backend-config PUBLIC Qt6::Core PRIVATE advapi32)
