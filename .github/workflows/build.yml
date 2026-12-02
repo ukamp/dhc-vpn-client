@@ -144,6 +144,14 @@ jobs:
       - name: CMake build
         run: cmake --build build --parallel
 
+      - name: Build Qt Core CLI and run unelevated tests
+        run: |
+          cmake -S . -B build/backend-config-ci -G "MinGW Makefiles" \
+            -DSWAN_BUILD_GUI=OFF -DSWAN_BUILD_SPIKE=OFF -DSWAN_BUILD_WINDIVERT_SPIKE=OFF \
+            -DSWAN_BUILD_BACKEND_CONFIG=ON -DSWAN_BUILD_BACKEND_CONFIG_TESTS=ON
+          cmake --build build/backend-config-ci --parallel
+          env -u DHC_PRIVILEGED_TESTS ctest --test-dir build/backend-config-ci --output-on-failure --verbose
+
       - name: Package distributable ZIP
         shell: pwsh
         run: ./scripts/package.ps1
