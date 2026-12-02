@@ -1,0 +1,38 @@
+From e7573555010415c0e743dbaed72cf77a98d406b4 Mon Sep 17 00:00:00 2001
+From: Ulf Kamp <ulf.kamp@gmail.com>
+Date: Wed, 2 Dec 2026 14:17:02 +0100
+Subject: [PATCH] swanctl: Reject configuration loading errors
+
+Treat a failed load (e.g. if the file is missing, can't be read, or
+contains invalid syntax) as an error instead of reconciling daemon state
+with an empty settings object. A valid empty configuration can still
+unload existing connections. Missing includes are not treated as errors.
+
+Closes strongswan/strongswan#3221
+Closes strongswan/strongswan#3222
+---
+ src/swanctl/swanctl.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/swanctl/swanctl.c b/src/swanctl/swanctl.c
+index 215cd41763..f822186db5 100644
+--- a/src/swanctl/swanctl.c
++++ b/src/swanctl/swanctl.c
+@@ -48,10 +48,11 @@ settings_t *load_swanctl_conf(char *file)
+ 				 DIRECTORY_SEPARATOR, SWANCTL_CONF);
+ 	}
+ 
+-	cfg = settings_create(file);
+-	if (!cfg)
++	cfg = settings_create(NULL);
++	if (!cfg->load_files(cfg, file, FALSE))
+ 	{
+-		fprintf(stderr, "parsing '%s' failed\n", file);
++		fprintf(stderr, "loading configuration '%s' failed\n", file);
++		cfg->destroy_clear(cfg);
+ 		return NULL;
+ 	}
+ 	free(swanctl_dir);
+-- 
+2.56.1
+
