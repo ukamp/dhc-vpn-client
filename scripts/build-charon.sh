@@ -182,6 +182,9 @@ echo "==> consolidate DLLs into bin/ and sbin/"
 cp -u "$prefix/lib/bin/"*.dll "$prefix/bin/" 2>/dev/null || true
 cp -u "$prefix/lib/bin/"*.dll "$prefix/sbin/" 2>/dev/null || true
 
+# Stage the crypto DLL and provider from the same MinGW installation.
+bash "$repo_root/scripts/stage-openssl-runtime.sh" "$prefix" /mingw64
+
 # Deploy transitive MinGW runtime DLLs alongside the exes
 echo "==> deploy MinGW runtime DLLs"
 bash "$repo_root/scripts/deploy-mingw-deps.sh" "$prefix/bin/charon-svc.exe" /mingw64/bin
