@@ -12,7 +12,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 
-STRONGSWAN_TAG="${STRONGSWAN_TAG:-6.0.6}"
+STRONGSWAN_TAG="${STRONGSWAN_TAG:-6.1.0}"
 WINTUN_VERSION="${WINTUN_VERSION:-0.14.1}"
 WINDIVERT_VERSION="${WINDIVERT_VERSION:-2.2.2}"
 
