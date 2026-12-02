@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <msi.h>
+#include "backendconfigdetail.h"
 #include "backendconfigurationmanager.h"
 #include "windowsconfigstore.h"
 #include <QCommandLineParser>

@@ -3,7 +3,7 @@
 #include <sddl.h>
 #include <aclapi.h>
 #include "windowsconfigstore.h"
-#include "profiletemplates.h"
+#include "backendconfigdetail.h"
 #include <QDir>
 #include <QFileInfo>
 #include <io.h>

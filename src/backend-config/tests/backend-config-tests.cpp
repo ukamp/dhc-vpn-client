@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <sddl.h>
 #include <aclapi.h>
+#include "backendconfigdetail.h"
+#include "profiletemplates.h"
 #include "backendconfigurationmanager.h"
 #include "windowsconfigstore.h"
 #include <QCoreApplication>
@@ -309,6 +311,26 @@ private slots:
             QVERIFY_EXCEPTION_THROWN(f.manager.apply(settings(), true), std::runtime_error);
             QCOMPARE(read(f.path("kernel-wfp")), QByteArray("foreign"));
             QCOMPARE(read(f.path("kernel-wintun")), wintun);
+        } catch (const std::exception &error) { QFAIL(error.what()); }
+    }
+
+    void validatesAllFilesBeforeWriting()
+    {
+        if (qEnvironmentVariable("DHC_PRIVILEGED_TESTS") != u"1") QSKIP("Opt-in privileged Windows fixture");
+        try {
+            Fixture f;
+            const auto first = snapshot(f.path("kernel-wfp"));
+            write(f.path("kernel-wintun"), "kernel-wintun {\n    load = yes\n    load = no\n}\n");
+            const auto second = snapshot(f.path("kernel-wintun"));
+            bool reachedWrite = false;
+            f.checkpoint = [&](const QString &) { reachedWrite = true; };
+
+            QVERIFY_EXCEPTION_THROWN(f.manager.plan(settings()), std::runtime_error);
+            QVERIFY_EXCEPTION_THROWN(f.manager.apply(settings(), true), std::runtime_error);
+            QVERIFY(!reachedWrite);
+            QCOMPARE(snapshot(f.path("kernel-wfp")).bytes, first.bytes);
+            QCOMPARE(snapshot(f.path("kernel-wintun")).bytes, second.bytes);
+            QVERIFY(QDir(f.state).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty());
         } catch (const std::exception &error) { QFAIL(error.what()); }
     }
 

@@ -1,3 +1,4 @@
+#include "backendconfigdetail.h"
 #include "profiletemplates.h"
 #include <QDir>
 #include <QFile>
