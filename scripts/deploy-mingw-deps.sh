@@ -57,3 +57,5 @@ for dll in "$target_dir"/*.dll; do
 done
 
 echo "deploy-mingw-deps: copied ${#copied[@]} DLL(s) into $target_dir"
+
+# Validation only: change the compiled strongSwan cache input.
