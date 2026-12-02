@@ -8,6 +8,16 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      cache_namespace:
+        description: 'Optional isolated cache namespace for validation'
+        required: false
+        default: ''
+        type: string
+      cache_only:
+        description: 'Skip GUI, Qt tests and packaging for cache follow-up runs'
+        required: false
+        default: false
+        type: boolean
       force_rebuild:
         description: 'Force a clean strongSwan build'
         required: false
@@ -65,7 +75,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: third_party
-          key: third_party-v2-${{ runner.os }}-${{ hashFiles('scripts/fetch-deps.sh') }}
+          key: ${{ inputs.cache_namespace && format('{0}-', inputs.cache_namespace) || '' }}third_party-v2-${{ runner.os }}-${{ hashFiles('scripts/fetch-deps.sh') }}
 
       - name: Fetch and validate external dependencies
         run: |
@@ -95,7 +105,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/charon-install
-          key: charon-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.charon-env.outputs.fingerprint }}-${{ hashFiles('src/plugin/**', 'src/wintun/**', 'src/windivert/**', 'patches/**', 'scripts/build-charon.sh', 'scripts/fetch-deps.sh', 'scripts/deploy-mingw-deps.sh') }}
+          key: ${{ inputs.cache_namespace && format('{0}-', inputs.cache_namespace) || '' }}charon-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.charon-env.outputs.fingerprint }}-${{ hashFiles('src/plugin/**', 'src/wintun/**', 'src/windivert/**', 'patches/**', 'scripts/build-charon.sh', 'scripts/fetch-deps.sh', 'scripts/deploy-mingw-deps.sh') }}
 
       - name: Build charon-svc
         if: steps.cache-charon.outputs.cache-hit != 'true'
@@ -109,6 +119,7 @@ jobs:
           key: ${{ steps.cache-charon.outputs.cache-primary-key }}
 
       - name: Upload compiled strongSwan
+        if: ${{ !inputs.cache_only }}
         uses: actions/upload-artifact@v4
         with:
           name: charon-build-${{ github.sha }}
@@ -117,12 +128,14 @@ jobs:
           retention-days: 14
 
       - name: Restore OpenSSL and prepare GUI build
+        if: ${{ !inputs.cache_only }}
         run: |
           pacman -S --noconfirm mingw-w64-x86_64-openssl mingw-w64-x86_64-make
           openssl version
           cmake --version
 
       - name: Verify MinGW build tools
+        if: ${{ !inputs.cache_only }}
         run: |
           echo "$PATH"
           pacman -Q mingw-w64-x86_64-make || true
@@ -135,6 +148,7 @@ jobs:
           cmake --version
 
       - name: CMake configure (GUI + spike tools)
+        if: ${{ !inputs.cache_only }}
         run: |
           cmake -S . -B build -G "MinGW Makefiles" \
             -DCMAKE_MAKE_PROGRAM="$(cygpath -m /mingw64/bin/mingw32-make.exe)" \
@@ -142,9 +156,11 @@ jobs:
             -DCMAKE_CXX_COMPILER="$(cygpath -m /mingw64/bin/g++.exe)"
 
       - name: CMake build
+        if: ${{ !inputs.cache_only }}
         run: cmake --build build --parallel
 
       - name: Build Qt Core CLI and run unelevated tests
+        if: ${{ !inputs.cache_only }}
         run: |
           cmake -S . -B build/backend-config-ci -G "MinGW Makefiles" \
             -DSWAN_BUILD_GUI=OFF -DSWAN_BUILD_SPIKE=OFF -DSWAN_BUILD_WINDIVERT_SPIKE=OFF \
@@ -153,14 +169,17 @@ jobs:
           env -u DHC_PRIVILEGED_TESTS ctest --test-dir build/backend-config-ci --output-on-failure --verbose
 
       - name: Package distributable ZIP
+        if: ${{ !inputs.cache_only }}
         shell: pwsh
         run: ./scripts/package.ps1
 
       - name: Build MSI installer
+        if: ${{ !inputs.cache_only }}
         shell: pwsh
         run: ./scripts/build-msi.ps1
 
       - name: Upload build artifact
+        if: ${{ !inputs.cache_only }}
         uses: actions/upload-artifact@v4
         with:
           name: dhc-vpn-build-${{ github.sha }}
